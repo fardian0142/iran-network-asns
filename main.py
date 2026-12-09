@@ -2,6 +2,7 @@
 import ipaddress
 import json
 import logging
+import random
 import re
 import sys
 import time
@@ -343,10 +344,12 @@ def normalize_prefixes(values, version):
             if network.version != version:
                 continue
 
-            if network.is_private or network.is_unspecified:
-                continue
-
-            if network.is_loopback or network.is_link_local:
+            if (
+                network.is_unspecified
+                or network.is_loopback
+                or network.is_link_local
+                or network.is_multicast
+            ):
                 continue
 
             if network.prefixlen == 0:
@@ -610,6 +613,155 @@ def build_cidr_database(asn_results):
     }
 
 
+def load_previous_prefixes():
+    if not OUTPUT_CIDR_JSON.exists():
+        logger.info(
+            "Previous CIDR database not found. "
+            "All current prefixes will be treated as new."
+        )
+        return set()
+
+    try:
+        with OUTPUT_CIDR_JSON.open(
+            "r",
+            encoding="utf-8",
+        ) as file:
+            previous_data = json.load(file)
+
+    except (OSError, json.JSONDecodeError) as error:
+        raise RuntimeError(
+            f"Unable to read previous CIDR database: {error}"
+        ) from error
+
+    if not isinstance(previous_data, dict):
+        raise ValueError(
+            "Previous CIDR database has an invalid structure"
+        )
+
+    previous_records = previous_data.get("prefixes")
+
+    if not isinstance(previous_records, list):
+        raise ValueError(
+            "Previous CIDR database has no valid prefixes list"
+        )
+
+    previous_prefixes = set()
+
+    for item in previous_records:
+        if not isinstance(item, dict):
+            continue
+
+        prefix = item.get("prefix")
+
+        if not isinstance(prefix, str):
+            continue
+
+        try:
+            network = ipaddress.ip_network(
+                prefix,
+                strict=False,
+            )
+            previous_prefixes.add(str(network))
+
+        except ValueError:
+            logger.warning(
+                "Invalid previous CIDR ignored: %s",
+                prefix,
+            )
+
+    logger.info(
+        "Loaded %s previous unique CIDR prefixes",
+        len(previous_prefixes),
+    )
+
+    return previous_prefixes
+
+
+def shuffle_prefixes(prefixes, previous_prefixes):
+    current_prefixes = set(prefixes)
+
+    new_prefixes = list(
+        current_prefixes - previous_prefixes
+    )
+
+    existing_prefixes = list(
+        current_prefixes & previous_prefixes
+    )
+
+    random.SystemRandom().shuffle(new_prefixes)
+    random.SystemRandom().shuffle(existing_prefixes)
+
+    return new_prefixes + existing_prefixes
+
+
+def apply_prefix_priority_and_shuffle(cidr_database):
+    previous_prefixes = load_previous_prefixes()
+
+    prefix_records = {
+        item["prefix"]: item
+        for item in cidr_database["prefixes"]
+    }
+
+    ordered_prefixes = shuffle_prefixes(
+        prefix_records.keys(),
+        previous_prefixes,
+    )
+
+    cidr_database["prefixes"] = [
+        prefix_records[prefix]
+        for prefix in ordered_prefixes
+    ]
+
+    new_prefixes = (
+        set(ordered_prefixes) - previous_prefixes
+    )
+
+    new_ipv4_count = 0
+    new_ipv6_count = 0
+
+    for asn_result in cidr_database["asns"]:
+        for version in ("ipv4", "ipv6"):
+            ordered = shuffle_prefixes(
+                asn_result[version],
+                previous_prefixes,
+            )
+
+            asn_result[version] = ordered
+
+            if version == "ipv4":
+                new_ipv4_count += sum(
+                    1 for prefix in ordered
+                    if prefix in new_prefixes
+                )
+            else:
+                new_ipv6_count += sum(
+                    1 for prefix in ordered
+                    if prefix in new_prefixes
+                )
+
+    logger.info(
+        "New unique CIDR prefixes: %s",
+        len(new_prefixes),
+    )
+
+    logger.info(
+        "Existing unique CIDR prefixes: %s",
+        len(ordered_prefixes) - len(new_prefixes),
+    )
+
+    logger.info(
+        "New IPv4 ASN-prefix entries: %s",
+        new_ipv4_count,
+    )
+
+    logger.info(
+        "New IPv6 ASN-prefix entries: %s",
+        new_ipv6_count,
+    )
+
+    return cidr_database
+
+
 def write_atomic(path, content):
     temporary_path = path.with_name(
         f".{path.name}.tmp"
@@ -715,6 +867,10 @@ def main():
             raise RuntimeError(
                 "No originated CIDR prefixes were returned"
             )
+
+        cidr_database = apply_prefix_priority_and_shuffle(
+            cidr_database
+        )
 
         save_outputs(
             asn_database,
