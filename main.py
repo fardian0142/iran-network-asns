@@ -1,9 +1,11 @@
 
+import ipaddress
 import json
 import logging
 import re
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -11,10 +13,17 @@ import requests
 
 
 BASE_DIR = Path(__file__).resolve().parent
-OUTPUT_JSON = BASE_DIR / "asn_database.json"
-OUTPUT_TXT = BASE_DIR / "iran_asn.txt"
+
+OUTPUT_ASN_JSON = BASE_DIR / "asn_database.json"
+OUTPUT_ASN_TXT = BASE_DIR / "iran_asn.txt"
+
+OUTPUT_CIDR_JSON = BASE_DIR / "cidr_database.json"
+OUTPUT_CIDR_TXT = BASE_DIR / "iran_cidrs.txt"
+OUTPUT_IPV4_TXT = BASE_DIR / "iran_ipv4_cidrs.txt"
+OUTPUT_IPV6_TXT = BASE_DIR / "iran_ipv6_cidrs.txt"
 
 COUNTRY = "IR"
+COUNTRY_NAME = "Iran"
 
 COUNTRY_ASNS_URL = (
     "https://stat.ripe.net/data/country-asns/data.json"
@@ -24,9 +33,16 @@ COUNTRY_RESOURCE_URL = (
     "https://stat.ripe.net/data/country-resource-list/data.json"
 )
 
-REQUEST_TIMEOUT = 30
+RIS_PREFIXES_URL = (
+    "https://stat.ripe.net/data/ris-prefixes/data.json"
+)
+
+SOURCE_APP = "iran-network-asns"
+
+REQUEST_TIMEOUT = 45
 MAX_RETRIES = 3
 RETRY_DELAY = 3
+MAX_WORKERS = 5
 
 HEADERS = {
     "User-Agent": "iran-network-asns/1.0",
@@ -55,12 +71,13 @@ def fetch_json(url, params):
             )
 
             response.raise_for_status()
+
             payload = response.json()
 
             if not isinstance(payload, dict):
                 raise ValueError("Invalid API response format")
 
-            if payload.get("status") not in (None, "ok"):
+            if payload.get("status") != "ok":
                 raise ValueError(
                     f"API returned status: {payload.get('status')}"
                 )
@@ -70,9 +87,9 @@ def fetch_json(url, params):
         except (
             requests.RequestException,
             ValueError,
-            json.JSONDecodeError,
         ) as error:
             last_error = error
+
             logger.warning(
                 "Request attempt %s/%s failed: %s",
                 attempt,
@@ -97,6 +114,7 @@ def parse_asn_values(value):
     if isinstance(value, int):
         if 0 < value <= 4294967295:
             results.add(value)
+
         return results
 
     if isinstance(value, str):
@@ -106,11 +124,13 @@ def parse_asn_values(value):
         )
 
         for pattern in patterns:
-            for match in re.findall(
+            matches = re.findall(
                 pattern,
                 value,
                 flags=re.IGNORECASE,
-            ):
+            )
+
+            for match in matches:
                 number = int(match)
 
                 if 0 < number <= 4294967295:
@@ -120,7 +140,9 @@ def parse_asn_values(value):
 
     if isinstance(value, (list, tuple, set)):
         for item in value:
-            results.update(parse_asn_values(item))
+            results.update(
+                parse_asn_values(item)
+            )
 
         return results
 
@@ -138,7 +160,9 @@ def get_country_asns_data(payload):
     data = payload.get("data", {})
 
     if not isinstance(data, dict):
-        raise ValueError("Country ASNs response has no valid data")
+        raise ValueError(
+            "Country ASNs response has no valid data"
+        )
 
     countries = data.get("countries", [])
 
@@ -156,7 +180,9 @@ def get_country_asns_data(payload):
     )
 
     if country_data is None:
-        raise ValueError("Iran data was not found in Country ASNs")
+        raise ValueError(
+            "Iran data was not found in Country ASNs"
+        )
 
     routed = parse_asn_values(
         country_data.get("routed", "")
@@ -169,6 +195,11 @@ def get_country_asns_data(payload):
     registered = routed | non_routed
 
     stats = country_data.get("stats", {})
+
+    if not registered:
+        raise ValueError(
+            "No Iranian ASNs found in primary source"
+        )
 
     return {
         "registered": registered,
@@ -184,7 +215,9 @@ def get_country_resource_asns(payload):
     data = payload.get("data", {})
 
     if not isinstance(data, dict):
-        raise ValueError("Country Resource List has no valid data")
+        raise ValueError(
+            "Country Resource List has no valid data"
+        )
 
     resources = data.get("resources", {})
 
@@ -197,13 +230,16 @@ def get_country_resource_asns(payload):
 
 
 def fetch_primary_source():
-    logger.info("Fetching Iranian ASNs from Country ASNs API")
+    logger.info(
+        "Fetching Iranian ASNs from Country ASNs API"
+    )
 
     payload = fetch_json(
         COUNTRY_ASNS_URL,
         {
             "resource": COUNTRY,
             "lod": 1,
+            "sourceapp": SOURCE_APP,
         },
     )
 
@@ -211,22 +247,28 @@ def fetch_primary_source():
 
 
 def fetch_secondary_source():
-    logger.info("Fetching Iranian ASNs from Country Resource List API")
+    logger.info(
+        "Fetching Iranian ASNs from Country Resource List API"
+    )
 
     payload = fetch_json(
         COUNTRY_RESOURCE_URL,
         {
             "resource": COUNTRY,
+            "sourceapp": SOURCE_APP,
         },
     )
 
     return get_country_resource_asns(payload)
 
 
-def build_database(primary, secondary):
+def build_asn_database(primary, secondary):
     routed = primary["routed"]
     non_routed = primary["non_routed"]
-    registered = primary["registered"] | secondary
+
+    registered = (
+        primary["registered"] | secondary
+    )
 
     all_asns = sorted(registered)
 
@@ -252,7 +294,7 @@ def build_database(primary, secondary):
 
     return {
         "country": COUNTRY,
-        "country_name": "Iran",
+        "country_name": COUNTRY_NAME,
         "generated_at": datetime.now(
             timezone.utc
         ).isoformat(),
@@ -280,30 +322,359 @@ def build_database(primary, secondary):
     }
 
 
-def save_database(database):
-    OUTPUT_JSON.write_text(
-        json.dumps(
-            database,
-            ensure_ascii=False,
-            indent=2,
-        ) + "\n",
+def normalize_prefixes(values, version):
+    if not isinstance(values, list):
+        raise ValueError(
+            f"Invalid IPv{version} prefix list"
+        )
+
+    result = set()
+
+    for value in values:
+        if not isinstance(value, str):
+            continue
+
+        try:
+            network = ipaddress.ip_network(
+                value,
+                strict=False,
+            )
+
+            if network.version != version:
+                continue
+
+            if network.is_private or network.is_unspecified:
+                continue
+
+            if network.is_loopback or network.is_link_local:
+                continue
+
+            if network.prefixlen == 0:
+                continue
+
+            result.add(str(network))
+
+        except ValueError:
+            logger.warning(
+                "Invalid IPv%s prefix ignored: %s",
+                version,
+                value,
+            )
+
+    return sorted(
+        result,
+        key=lambda item: (
+            int(
+                ipaddress.ip_network(item).network_address
+            ),
+            ipaddress.ip_network(item).prefixlen,
+        ),
+    )
+
+
+def fetch_asn_prefixes(asn):
+    payload = fetch_json(
+        RIS_PREFIXES_URL,
+        {
+            "resource": f"AS{asn}",
+            "list_prefixes": "true",
+            "types": "o",
+            "af": "v4,v6",
+            "noise": "filter",
+            "sourceapp": SOURCE_APP,
+        },
+    )
+
+    data = payload.get("data", {})
+
+    if not isinstance(data, dict):
+        raise ValueError(
+            f"AS{asn}: invalid RIS Prefixes response"
+        )
+
+    resource = str(data.get("resource", "")).upper()
+
+    if resource not in (
+        str(asn),
+        f"AS{asn}",
+    ):
+        raise ValueError(
+            f"AS{asn}: unexpected API resource {resource}"
+        )
+
+    prefixes = data.get("prefixes")
+
+    if not isinstance(prefixes, dict):
+        raise ValueError(
+            f"AS{asn}: missing prefixes data"
+        )
+
+    ipv4_data = prefixes.get("v4", {})
+    ipv6_data = prefixes.get("v6", {})
+
+    if not isinstance(ipv4_data, dict):
+        raise ValueError(
+            f"AS{asn}: invalid IPv4 data"
+        )
+
+    if not isinstance(ipv6_data, dict):
+        raise ValueError(
+            f"AS{asn}: invalid IPv6 data"
+        )
+
+    ipv4 = normalize_prefixes(
+        ipv4_data.get("originating", []),
+        4,
+    )
+
+    ipv6 = normalize_prefixes(
+        ipv6_data.get("originating", []),
+        6,
+    )
+
+    return {
+        "asn": asn,
+        "name": f"AS{asn}",
+        "country": COUNTRY,
+        "ipv4": ipv4,
+        "ipv6": ipv6,
+        "ipv4_count": len(ipv4),
+        "ipv6_count": len(ipv6),
+        "total_prefixes": len(ipv4) + len(ipv6),
+        "query_time": data.get("query_time"),
+        "latest_time": data.get("latest_time"),
+    }
+
+
+def collect_asn_prefixes(asns):
+    results = []
+    failures = []
+
+    logger.info(
+        "Starting CIDR discovery for %s routed ASNs",
+        len(asns),
+    )
+
+    with ThreadPoolExecutor(
+        max_workers=MAX_WORKERS
+    ) as executor:
+
+        futures = {
+            executor.submit(
+                fetch_asn_prefixes,
+                asn,
+            ): asn
+            for asn in asns
+        }
+
+        completed = 0
+
+        for future in as_completed(futures):
+            asn = futures[future]
+            completed += 1
+
+            try:
+                result = future.result()
+                results.append(result)
+
+                logger.info(
+                    "[%s/%s] AS%s | IPv4: %s | IPv6: %s",
+                    completed,
+                    len(asns),
+                    asn,
+                    result["ipv4_count"],
+                    result["ipv6_count"],
+                )
+
+            except Exception as error:
+                failures.append({
+                    "asn": asn,
+                    "error": str(error),
+                })
+
+                logger.error(
+                    "[%s/%s] AS%s failed: %s",
+                    completed,
+                    len(asns),
+                    asn,
+                    error,
+                )
+
+    if failures:
+        failed_asns = ", ".join(
+            f"AS{item['asn']}"
+            for item in failures
+        )
+
+        raise RuntimeError(
+            f"CIDR discovery incomplete. "
+            f"{len(failures)} ASN requests failed: "
+            f"{failed_asns}"
+        )
+
+    return sorted(
+        results,
+        key=lambda item: item["asn"],
+    )
+
+
+def build_cidr_database(asn_results):
+    prefix_origins = {}
+
+    for result in asn_results:
+        asn = result["asn"]
+
+        for prefix in result["ipv4"] + result["ipv6"]:
+            prefix_origins.setdefault(
+                prefix,
+                set(),
+            ).add(asn)
+
+    all_prefixes = sorted(
+        prefix_origins,
+        key=lambda item: (
+            ipaddress.ip_network(item).version,
+            int(
+                ipaddress.ip_network(item).network_address
+            ),
+            ipaddress.ip_network(item).prefixlen,
+        ),
+    )
+
+    prefix_records = []
+
+    for prefix in all_prefixes:
+        network = ipaddress.ip_network(prefix)
+
+        prefix_records.append({
+            "prefix": prefix,
+            "version": network.version,
+            "origin_asns": sorted(
+                prefix_origins[prefix]
+            ),
+        })
+
+    ipv4_count = sum(
+        1
+        for item in prefix_records
+        if item["version"] == 4
+    )
+
+    ipv6_count = sum(
+        1
+        for item in prefix_records
+        if item["version"] == 6
+    )
+
+    total_asn_prefixes = sum(
+        item["total_prefixes"]
+        for item in asn_results
+    )
+
+    return {
+        "country": COUNTRY,
+        "country_name": COUNTRY_NAME,
+        "generated_at": datetime.now(
+            timezone.utc
+        ).isoformat(),
+        "source": RIS_PREFIXES_URL,
+        "source_app": SOURCE_APP,
+        "method": "RIPE RIS originated prefixes",
+        "statistics": {
+            "total_routed_asns": len(asn_results),
+            "total_asn_prefixes": total_asn_prefixes,
+            "unique_prefixes": len(prefix_records),
+            "ipv4_prefixes": ipv4_count,
+            "ipv6_prefixes": ipv6_count,
+            "duplicate_origins": (
+                total_asn_prefixes - len(prefix_records)
+            ),
+            "asns_with_prefixes": sum(
+                1
+                for item in asn_results
+                if item["total_prefixes"] > 0
+            ),
+            "asns_without_prefixes": sum(
+                1
+                for item in asn_results
+                if item["total_prefixes"] == 0
+            ),
+        },
+        "query_times": sorted({
+            item["query_time"]
+            for item in asn_results
+            if item["query_time"]
+        }),
+        "asns": asn_results,
+        "prefixes": prefix_records,
+    }
+
+
+def write_atomic(path, content):
+    temporary_path = path.with_name(
+        f".{path.name}.tmp"
+    )
+
+    temporary_path.write_text(
+        content,
         encoding="utf-8",
     )
+
+    temporary_path.replace(path)
+
+
+def save_outputs(asn_database, cidr_database):
+    asn_json = json.dumps(
+        asn_database,
+        ensure_ascii=False,
+        indent=2,
+    ) + "\n"
+
+    cidr_json = json.dumps(
+        cidr_database,
+        ensure_ascii=False,
+        indent=2,
+    ) + "\n"
 
     asn_lines = [
         f"AS{item['asn']}"
-        for item in database["asns"]
+        for item in asn_database["asns"]
     ]
 
-    OUTPUT_TXT.write_text(
-        "\n".join(asn_lines) + (
-            "\n" if asn_lines else ""
-        ),
-        encoding="utf-8",
-    )
+    ipv4 = [
+        item["prefix"]
+        for item in cidr_database["prefixes"]
+        if item["version"] == 4
+    ]
 
-    logger.info("Saved %s", OUTPUT_JSON.name)
-    logger.info("Saved %s", OUTPUT_TXT.name)
+    ipv6 = [
+        item["prefix"]
+        for item in cidr_database["prefixes"]
+        if item["version"] == 6
+    ]
+
+    all_cidrs = ipv4 + ipv6
+
+    outputs = {
+        OUTPUT_ASN_JSON: asn_json,
+        OUTPUT_ASN_TXT: (
+            "\n".join(asn_lines) + "\n"
+        ),
+        OUTPUT_CIDR_JSON: cidr_json,
+        OUTPUT_CIDR_TXT: (
+            "\n".join(all_cidrs) + "\n"
+        ),
+        OUTPUT_IPV4_TXT: (
+            "\n".join(ipv4) + "\n"
+        ),
+        OUTPUT_IPV6_TXT: (
+            "\n".join(ipv6) + "\n"
+        ),
+    }
+
+    for path, content in outputs.items():
+        write_atomic(path, content)
+        logger.info("Saved %s", path.name)
 
 
 def main():
@@ -311,40 +682,92 @@ def main():
         primary = fetch_primary_source()
         secondary = fetch_secondary_source()
 
-        database = build_database(
+        asn_database = build_asn_database(
             primary,
             secondary,
         )
 
-        if not database["asns"]:
+        if not asn_database["asns"]:
             raise RuntimeError(
                 "No Iranian ASNs were returned"
             )
 
-        save_database(database)
+        routed_asns = [
+            item["asn"]
+            for item in asn_database["asns"]
+            if item["routed"]
+        ]
 
-        stats = database["statistics"]
+        if not routed_asns:
+            raise RuntimeError(
+                "No routed Iranian ASNs were found"
+            )
 
-        logger.info("Iran ASN discovery completed")
-        logger.info(
-            "Total registered: %s",
-            stats["total_registered"],
+        asn_results = collect_asn_prefixes(
+            routed_asns
         )
-        logger.info(
-            "Routed: %s",
-            stats["routed"],
+
+        cidr_database = build_cidr_database(
+            asn_results
         )
-        logger.info(
-            "Non-routed: %s",
-            stats["non_routed"],
+
+        if not cidr_database["prefixes"]:
+            raise RuntimeError(
+                "No originated CIDR prefixes were returned"
+            )
+
+        save_outputs(
+            asn_database,
+            cidr_database,
         )
+
+        asn_stats = asn_database["statistics"]
+        cidr_stats = cidr_database["statistics"]
+
         logger.info(
-            "Secondary only: %s",
-            stats["secondary_only"],
+            "Iran network discovery completed successfully"
+        )
+
+        logger.info(
+            "Registered ASNs: %s",
+            asn_stats["total_registered"],
+        )
+
+        logger.info(
+            "Routed ASNs: %s",
+            asn_stats["routed"],
+        )
+
+        logger.info(
+            "Non-routed ASNs: %s",
+            asn_stats["non_routed"],
+        )
+
+        logger.info(
+            "Unique CIDR prefixes: %s",
+            cidr_stats["unique_prefixes"],
+        )
+
+        logger.info(
+            "IPv4 prefixes: %s",
+            cidr_stats["ipv4_prefixes"],
+        )
+
+        logger.info(
+            "IPv6 prefixes: %s",
+            cidr_stats["ipv6_prefixes"],
+        )
+
+        logger.info(
+            "ASNs without prefixes: %s",
+            cidr_stats["asns_without_prefixes"],
         )
 
     except Exception as error:
-        logger.exception("Discovery failed: %s", error)
+        logger.exception(
+            "Iran network discovery failed: %s",
+            error,
+        )
         sys.exit(1)
 
 
