@@ -1,9 +1,9 @@
 {
   "country": "IR",
   "country_name": "Iran",
-  "generated_at": "2026-12-09T14:31:46.600188+00:00",
-  "source_data_time": "2026-12-07T00:00:00",
-  "query_time": "2026-12-07T00:00:00",
+  "generated_at": "2026-12-09T17:22:48.736565+00:00",
+  "source_data_time": "2026-12-08T00:00:00",
+  "query_time": "2026-12-08T00:00:00",
   "sources": {
     "primary": "https://stat.ripe.net/data/country-asns/data.json",
     "secondary": "https://stat.ripe.net/data/country-resource-list/data.json"
