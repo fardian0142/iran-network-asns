@@ -7,10 +7,14 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: iran-network-asn-discovery
+  cancel-in-progress: false
+
 jobs:
   discover:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 60
 
     steps:
       - name: Checkout repository
@@ -29,7 +33,7 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: Run ASN discovery
+      - name: Run ASN and CIDR discovery
         run: python main.py
 
       - name: Commit and push changes
@@ -37,11 +41,17 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-          git add asn_database.json iran_asn.txt
+          git add \
+            asn_database.json \
+            iran_asn.txt \
+            cidr_database.json \
+            iran_cidrs.txt \
+            iran_ipv4_cidrs.txt \
+            iran_ipv6_cidrs.txt
 
           if git diff --cached --quiet; then
             echo "No changes detected."
           else
-            git commit -m "Update Iranian ASN database"
+            git commit -m "Update Iranian ASN and CIDR databases"
             git push origin HEAD:main
           fi
