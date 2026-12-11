@@ -1,19 +1,19 @@
 {
   "country": "IR",
   "country_name": "Iran",
-  "generated_at": "2026-12-11T16:20:23.274114+00:00",
-  "source_data_time": "2026-12-09T00:00:00",
-  "query_time": "2026-12-09T00:00:00",
+  "generated_at": "2026-12-11T16:40:22.154367+00:00",
+  "source_data_time": "2026-12-10T00:00:00",
+  "query_time": "2026-12-10T00:00:00",
   "sources": {
     "primary": "https://stat.ripe.net/data/country-asns/data.json",
     "secondary": "https://stat.ripe.net/data/country-resource-list/data.json"
   },
   "statistics": {
-    "total_registered": 861,
+    "total_registered": 862,
     "routed": 606,
-    "non_routed": 255,
+    "non_routed": 256,
     "secondary_only": 0,
-    "api_registered_count": 861,
+    "api_registered_count": 862,
     "api_routed_count": 606
   },
   "asns": [
@@ -8383,6 +8383,16 @@
       "country": "IR",
       "registered": true,
       "routed": true,
+      "sources": [
+        "country-asns"
+      ]
+    },
+    {
+      "asn": 217828,
+      "name": "AS217828",
+      "country": "IR",
+      "registered": true,
+      "routed": false,
       "sources": [
         "country-asns"
       ]
