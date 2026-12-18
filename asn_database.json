@@ -1,20 +1,20 @@
 {
   "country": "IR",
   "country_name": "Iran",
-  "generated_at": "2026-12-18T16:01:17.497498+00:00",
-  "source_data_time": "2026-12-16T00:00:00",
-  "query_time": "2026-12-16T00:00:00",
+  "generated_at": "2026-12-18T16:31:32.362186+00:00",
+  "source_data_time": "2026-12-17T00:00:00",
+  "query_time": "2026-12-17T00:00:00",
   "sources": {
     "primary": "https://stat.ripe.net/data/country-asns/data.json",
     "secondary": "https://stat.ripe.net/data/country-resource-list/data.json"
   },
   "statistics": {
     "total_registered": 863,
-    "routed": 605,
-    "non_routed": 258,
+    "routed": 601,
+    "non_routed": 262,
     "secondary_only": 0,
     "api_registered_count": 863,
-    "api_routed_count": 605
+    "api_routed_count": 601
   },
   "asns": [
     {
@@ -832,7 +832,7 @@
       "name": "AS39466",
       "country": "IR",
       "registered": true,
-      "routed": true,
+      "routed": false,
       "sources": [
         "country-asns"
       ]
@@ -2462,7 +2462,7 @@
       "name": "AS51732",
       "country": "IR",
       "registered": true,
-      "routed": true,
+      "routed": false,
       "sources": [
         "country-asns"
       ]
@@ -7362,7 +7362,7 @@
       "name": "AS213551",
       "country": "IR",
       "registered": true,
-      "routed": true,
+      "routed": false,
       "sources": [
         "country-asns"
       ]
@@ -8532,7 +8532,7 @@
       "name": "AS218970",
       "country": "IR",
       "registered": true,
-      "routed": true,
+      "routed": false,
       "sources": [
         "country-asns"
       ]
